@@ -116,17 +116,43 @@ def _clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
 
+def _manual_exv_standby_active():
+    """SAFE_STOP 下经 supervisor 联锁授权的独立手动 EXV 运行许可。"""
+    il = state.supervisor_interlocks
+    return (
+        not state.state_data[state.ST_SYSTEM_ENABLE] and
+        state.sys_mode == state.MODE_SAFE_STOP and
+        state.manual_params.get("MANUAL_MODE_ENABLE", 0) and
+        il.get("manual_exv_standby_enable", False) and
+        il["exv_enable"] and
+        not state.state_data[state.ST_VALVE_FAULT]
+    )
+
+
+def _exv_task_enabled():
+    return bool(state.state_data[state.ST_SYSTEM_ENABLE] or
+                _manual_exv_standby_active())
+
+
+def _sync_exv_enable():
+    """总使能或手动待机许可有效时保持 EN；否则关闭 EN。"""
+    enabled = _exv_task_enabled()
+    exv.set_enabled(enabled)
+    return enabled
+
+
 def _exv_target_override():
     """
     返回非 None 表示当前应使用绝对开度目标（直接定位），None 表示跑过热度 PID。
-    优先级：手动模式 > 启动/停机时 supervisor 给定目标 > RUNNING 自动 PID。
+    优先级：停机序列 > 手动模式 > 启动序列 > RUNNING 自动 PID。
+    手动覆盖不要求 RUNNING，但不得干扰总停机/故障停机序列。
     """
     sys_mode = state.sys_mode
     il = state.supervisor_interlocks
 
-    # 手动模式：hr9=1 时 EXV 受 hr14 控制（仅 RUNNING 期间允许手动覆盖）
+    # 手动模式：0x2=1 时 EXV 受 4x223 控制；使能联锁和 STOPPING 序列优先。
     if (state.manual_params.get("MANUAL_MODE_ENABLE", 0) and
-            sys_mode == state.MODE_RUNNING):
+            sys_mode != state.MODE_STOPPING and il["exv_enable"]):
         return state.manual_params.get("MANUAL_EXV_PCT", 0.0)
 
     # 启动 / 停机序列：supervisor 通过 interlocks 下发目标开度
@@ -139,7 +165,7 @@ def _exv_target_override():
 async def pid_loop():
     global pending_delta
     while True:
-        if not state.state_data[state.ST_SYSTEM_ENABLE]:
+        if not _sync_exv_enable():
             # Do not retain commands generated before the system was stopped.
             pending_delta = 0.0
             await asyncio.sleep_ms(1000)
@@ -152,13 +178,15 @@ async def pid_loop():
             # 直接定位模式：启动 / 停机 / 手动
             state.exv_target_pct = float(target)
             current = state.state_data[state.ST_VALVE_POS]
+            # 绝对目标定位也按 max_delta 分段，避免一次大行程。
             delta = _clamp(target - current,
                            -_exv_ctrl.max_delta, _exv_ctrl.max_delta)
             # 阀门空闲时才下发新目标，避免覆盖正在执行的移动
             if not valve_busy:
                 pending_delta = delta
-            print("[EXV] 直接定位 target=%.1f%% cur=%.1f%% delta=%+.2f busy=%s" % (
-                  target, current, delta, valve_busy))
+                if abs(delta) >= 0.01:
+                    print("[EXV] 直接定位 target=%.1f%% cur=%.1f%% delta=%+.2f" % (
+                          target, current, delta))
         else:
             # RUNNING 自动：过热度 PID；目标开度镜像为当前实际开度
             state.exv_target_pct = state.state_data[state.ST_VALVE_POS]
@@ -185,7 +213,7 @@ async def pid_loop():
 async def valve_loop():
     global pending_delta, valve_busy
     while True:
-        if not state.state_data[state.ST_SYSTEM_ENABLE]:
+        if not _sync_exv_enable():
             pending_delta = 0.0
             await asyncio.sleep_ms(100)
             continue
@@ -193,7 +221,7 @@ async def valve_loop():
         # 定期归零检查（每20次动作触发）
         # await exv.check_and_rehome()
 
-        # 有积压 且 阀门空闲 → 取出执行
+        # 保持原执行逻辑：累积增量达到 1% 且阀门空闲时取出执行。
         if abs(pending_delta) >= 1.0 and not valve_busy:
             # 取出当前所有积压，清零
             # 执行期间新delta继续累积到清零后的pending
@@ -201,8 +229,10 @@ async def valve_loop():
             pending_delta = 0.0
             valve_busy    = True
 
-            print("[Valve] 开始执行 delta=%+.2f | pos=%d步 pct=%.1f%%" % (
-                  delta, exv.get_position_steps(), exv.get_position_pct()))
+            steps = round(abs(delta) * exv.STEPS_PER_PCT)
+            print("[Valve] 开始执行 delta=%+.2f steps=%d freq=%dHz | pos=%d步 pct=%.1f%%" % (
+                  delta, steps, exv.MOVE_FREQ_HZ,
+                  exv.get_position_steps(), exv.get_position_pct()))
 
             ok = await exv.move_delta_pct(delta)
 
@@ -233,10 +263,11 @@ async def valve_loop():
 
 async def run():
     """
-    上电归零 + 启动 pid_loop 和 valve_loop
+    总使能或 supervisor 授权的手动 EXV 待机许可下启动控制循环。
+    控制循环首次启动时先 homing；循环运行后切换手动模式不会重新 homing。
     main.py 在 asyncio.gather 里调用此函数
     """
-    if not state.state_data[state.ST_SYSTEM_ENABLE]:
+    if not _sync_exv_enable():
         await asyncio.sleep_ms(100)
         return
 

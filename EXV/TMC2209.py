@@ -3,7 +3,7 @@
 # 适用：三花 DPF(TS1) 系列 EXV，双极接法，6线中抽悬空
 #
 # 实际接线（与 EXV/EXV.py 中的实例配置一致）：
-#   STEP     → PD13  (TIM4_CH2 PWM 脉冲)
+#   STEP     → PD13  (普通移动: TIM4 更新中断 GPIO; homing: TIM4 CH2 PWM)
 #   DIR      → PE10
 #   EN       → PE12  (低电平使能)
 #   PDN_UART → UART7, 115200 baud；PE7/PE8 (TX/RX)，单线半双工
@@ -58,10 +58,18 @@ class TMC2209:
         self.r_sense = r_sense
         self._stall_flag = False
         self._running = False
+        self._enabled = False
         self._tim = None
+        self._step_target = 0
+        self._half_count = 0
+        self._pulse_count = 0
+        self._step_done = False
+        self._step_armed = False
 
         # ── 引脚初始化（全部必须在 ExtInt 之前赋值）──────────
         self.step = Pin(step_pin, Pin.OUT, value=0)
+        # Cache the bound GPIO writer outside IRQ context; the STEP ISR only calls it.
+        self._step_write = self.step.value
         self.dir  = Pin(dir_pin,  Pin.OUT, value=0)
         self.en   = Pin(en_pin,   Pin.OUT, value=1)   # 高电平=禁用
         # self.diag = Pin(diag_pin, Pin.IN,  Pin.PULL_DOWN)
@@ -208,11 +216,21 @@ class TMC2209:
 
     # ─── 使能 / 禁用 ──────────────────────────────────────────
     def enable(self):
-        self.en.value(0)       # 低电平使能
-        time.sleep_ms(5)
+        if not self._enabled:
+            self.en.value(0)   # 低电平使能
+            self._enabled = True
+            time.sleep_ms(5)
 
     def disable(self):
-        self.en.value(1)
+        if self._enabled:
+            self.en.value(1)
+            self._enabled = False
+
+    def set_enabled(self, enabled: bool):
+        if enabled:
+            self.enable()
+        else:
+            self.disable()
 
     # ─── 状态查询 ─────────────────────────────────────────────
     def check_driver(self) -> bool:
@@ -231,89 +249,103 @@ class TMC2209:
             return False   # bit1 drv_err 或 bit2 uv_cp
         return True
 
-    # ─── PWM STEP脉冲（Timer4 Ch2 → PD13）────────────────────
-    def _start_pwm(self, freq: int):
-        self._tim = Timer(4, freq=freq)
+    # ─── 硬件计数 STEP 脉冲（TIM4 更新中断 → PD13 GPIO）────────
+    def _step_isr(self, _tim):
+        """以 2×步进频率翻转 STEP；每个完整高/低周期计为 1 步。"""
+        if not self._step_armed or self._step_done:
+            return
+        self._half_count += 1
+        if self._half_count & 1:
+            self._step_write(1)
+            return
+
+        # 下降沿：一个完整 STEP 周期结束
+        self._step_write(0)
+        self._pulse_count += 1
+        if self._pulse_count >= self._step_target:
+            self._step_done = True
+            self._running = False
+
+    def _start_pwm(self, freq: int, steps: int):
+        self._step_target = steps
+        self._half_count = 0
+        self._pulse_count = 0
+        self._step_done = False
+        self._step_write(0)
+        # 先武装再启动 Timer，避免首个半周期被漏计。
+        self._step_armed = True
+        # TIM4 更新中断负责翻转 GPIO，不再由协程 sleep 决定停止时刻。
+        self._tim = Timer(4, freq=freq * 2, callback=self._step_isr)
+
+    def _start_homing_pwm(self):
+        """恢复原 homing 逻辑：TIM4 CH2 输出 300Hz、50% 占空比 PWM。"""
+        self.step.value(0)
+        self._tim = Timer(4, freq=300)
         self._tim.channel(2, Timer.PWM,
                           pin=self.step,
                           pulse_width_percent=50)
 
     def _stop_pwm(self):
+        self._step_armed = False
+        self._step_write(0)
         if self._tim:
             self._tim.deinit()
             self._tim = None
+        # homing 的 TIM4 CH2 会把 PD13 切到复用功能；恢复 GPIO 供后续 ISR 翻转。
+        self.step.init(Pin.OUT, value=0)
+
+    async def _run_steps(self, steps: int, freq: int) -> bool:
+        """按硬件更新中断计数执行 steps 个完整 STEP 脉冲。"""
+        if steps <= 0:
+            return True
+        expected_ms = (steps * 1000 + freq - 1) // freq
+        start_ms = time.ticks_ms()
+        self._running = True
+        self._start_pwm(freq, steps)
+
+        # sleep 仅用于轮询完成标志；停止时刻由 TIM4 ISR 的脉冲计数决定。
+        while not self._step_done:
+            if time.ticks_diff(time.ticks_ms(), start_ms) > expected_ms + 1000:
+                self._stop_pwm()
+                self._running = False
+                print("[TMC2209] STEP硬件计数超时: 请求%d步, 完成%d步" %
+                      (steps, self._pulse_count))
+                return False
+            await asyncio.sleep_ms(1)
+
+        completed = self._pulse_count
+        self._stop_pwm()
+        self._running = False
+        if completed != steps:
+            print("[TMC2209] STEP计数不一致: 请求%d步, 完成%d步" %
+                  (steps, completed))
+            return False
+        return True
 
     # ─── 异步运动（核心接口）─────────────────────────────────
     async def async_move(self, steps: int, freq: int, direction: int,
                          energize_ms: int = 750) -> bool:
         if steps <= 0:
             return True
- 
+
         self.dir.value(direction)
- 
-        # 动作前通电等待
-        self.enable()
+
+        # EN 由 Valve_CRTL 按系统/手动待机状态保持，不在每次动作后切换。
         await asyncio.sleep_ms(energize_ms)
- 
-        period_ms = int(1000 * steps / freq)
-        self._running = True
-        self._start_pwm(freq)
- 
-        await asyncio.sleep_ms(period_ms)
- 
-        self._stop_pwm()
-        self._running = False
- 
-        # 动作后等待稳定再断电
+        ok = await self._run_steps(steps, freq)
         await asyncio.sleep_ms(energize_ms)
-        self.disable()
-        return True
-    # async def async_move(self, steps: int, freq: int, direction: int) -> bool:
-    #     """
-    #     异步运行指定步数，不阻塞其他协程
-    #     direction: 1=开阀, 0=关阀
-    #     返回: True=正常完成, False=失步中止
-    #     """
-    #     if steps <= 0:
-    #         return True
-
-    #     self._stall_flag = False
-    #     self.dir.value(direction)
-    #     self.enable()
-    #     await asyncio.sleep_ms(10)
-
-    #     period_ms = int(1000 * steps / freq)
-    #     self._running = True
-    #     self._start_pwm(freq)
-
-    #     elapsed = 0
-    #     while elapsed < period_ms:
-    #         if self._stall_flag:
-    #             # ISR已经调用了_emergency_stop，这里只需返回
-    #             return False
-    #         await asyncio.sleep_ms(10)
-    #         elapsed += 10
-
-    #     self._stop_pwm()
-    #     self._running = False
-    #     self.disable()
-    #     return True
+        return ok
 
     # ─── 归零（关阀到底）───────────────
     async def homing(self) -> bool:
         self.dir.value(0)
- 
-        # 动作前通电等待
-        self.enable()
+
+        # 恢复原 homing：通电等待 750ms，300Hz PWM 运行 2s，再等待 750ms。
         await asyncio.sleep_ms(750)
- 
         self._running = True
-        self._start_pwm(300)
+        self._start_homing_pwm()
         await asyncio.sleep_ms(2000)
         self._stop_pwm()
         self._running = False
- 
-        # 动作后等待稳定再断电
         await asyncio.sleep_ms(750)
-        self.disable()
         return True

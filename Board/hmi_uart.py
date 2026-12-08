@@ -207,6 +207,29 @@ def _write_param_value(symbol, value):
         state.state_data[state.ST_SYSTEM_ENABLE] = 1 if value else 0
         return True
 
+    if symbol == "MANUAL_MODE_ENABLE":
+        state.manual_params[symbol] = 1 if value else 0
+        # 模式切换后必须重新写油门，不能复用旧设定值自动启动。
+        state.manual_throttle_armed["comp"] = False
+        state.manual_throttle_armed["cond_fan"] = False
+        state.manual_throttle_armed["evap_fan"] = False
+        return True
+
+    manual_throttle_symbols = {
+        "MANUAL_COMP_THROTTLE": "comp",
+        "MANUAL_COND_FAN_THROTTLE": "cond_fan",
+        "EVAP_FAN_USER_THROTTLE": "evap_fan",
+    }
+    if symbol in manual_throttle_symbols:
+        if symbol in state.manual_params:
+            state.manual_params[symbol] = value
+        else:
+            state.evap_fan_user_params[symbol] = value
+        key = manual_throttle_symbols[symbol]
+        state.manual_throttle_armed[key] = bool(
+            state.manual_params.get("MANUAL_MODE_ENABLE", 0) and value > 0)
+        return True
+
     if symbol in state.manual_params:
         state.manual_params[symbol] = value
         return True

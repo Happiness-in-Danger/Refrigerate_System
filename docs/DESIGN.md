@@ -58,7 +58,7 @@
 - **ESC1**：蒸发风机（Pico + 无刷 ESC）
 - **ESC2**：冷凝风机（Pico + 无刷 ESC）
 - **ESC3**：备用
-- **EXV**：步进电机 + TMC2209（UART7 单线 + TIM4 PWM 脉冲）
+- **EXV**：步进电机 + TMC2209（UART7 单线；普通移动 TIM4 更新中断按脉冲数翻转 STEP，homing 使用 TIM4 CH2 300Hz PWM）
 
 ### 1.3 系统类型与样机范围
 
@@ -96,8 +96,8 @@
 | UART7 | EXV TMC2209 | 115200 | 已配置 |
 | UART8 | Modbus RTU 从机（正式方案） | 9600，RS485 转接板 | 已配置 |
 | SPI1 | AD7124（5×PT100） | CS=PG15 | 正常 |
-| TIM4 CH2 | TMC2209 STEP 脉冲 | PD13 | 正常 |
-| GPIO | EXV DIR/EN | PE10 / PE12 | 正常 |
+| TIM4 更新中断 / CH2 | 普通移动 STEP 脉冲计数/GPIO 翻转；homing 300Hz PWM | PD13 | 正常 |
+| GPIO | EXV DIR/EN | PE10 / PE12 | EN 总使能/手动待机保持，动作结束不切换 |
 | ADC | 压力×2（PC2/PC3，adc_direct 16-bit）、电流（PA4，pyb.ADC 12-bit）、备用（PA5） | — | PC2/PC3 已跑通；PA4 采集代码已实现 |
 
 ### 2.2 传感器配置
@@ -391,13 +391,13 @@ BOOT → SELF_TEST（外设显式 init，失败进 DEGRADED）
 | S0 | 进入 STARTUP；锁存启动请求 | sys_mode=STARTUP | — |
 | S1 | 冷凝风机固定油门 → `COND_FAN_START_THROTTLE` | 反馈转速有效（`ST_ESC2_RPM` > 0） | 延时确认后告警/停机 |
 | S2 | 蒸发风机固定油门 → `EVAP_FAN_START_THROTTLE` | 反馈转速有效（`ST_ESC1_RPM` > 0） | 延时确认后告警/停机 |
-| S3 | EXV 到固定开度 `EXV_START_POS`（% 或步数） | 到位且无 EXV_FAULT | 延时确认后 → SAFE_STOP |
+| S3 | EXV 到 `EXV_START_POS`；手动模式改为 `MANUAL_EXV_PCT` | 到位且无 EXV_FAULT | 延时确认后 → SAFE_STOP |
 | S4 | **EXV 开始动作后延时** `delay_slots[EXV_TO_COMP_DELAY_SLOT]` 秒，再以固定启动油门启动压缩机 | 反馈转速有效（RPM 环启用时闭环调节启动油门对应目标） | 超时/无反馈 → SAFE_STOP |
 | S5 | 系统层晋级（二选一，coils 0x8 可配）| 晋级条件满足 | 超时 → SAFE_STOP |
 | S6 | 进入 RUNNING；EXV 过热度环使能；各保护武装 | sys_mode=RUNNING | — |
 
 **启动时油门控制（当前实现）**：
-- **S1/S2**：supervisor 输出固定基础油门（`COND_FAN_START_THROTTLE` / `EVAP_FAN_START_THROTTLE`）；对应转速环若启用，设备模块按映射目标转速闭环调节
+- **S1/S2**：supervisor 输出固定基础油门（`COND_FAN_START_THROTTLE` / `EVAP_FAN_START_THROTTLE`）；手动模式由设备层覆盖为手动油门；对应转速环若启用，设备模块按映射目标转速闭环调节
 - **S4 启动**：压缩机以恒定基础油门启动（`COMP_START_THROTTLE`），无油门斜坡；转速环若启用，则闭环调节该基础油门映射出的目标转速
 - **转速环**：STARTUP 期间若启用，同样按基础油门映射目标转速并闭环调节；若禁用则开环下发启动油门
 
@@ -872,7 +872,7 @@ RUNNING_THERMO_OFF = 3  # R4: 达到设定，压缩机停
 | 0x2（coils[1]） | `MANUAL_MODE_ENABLE` | bit | 0=自动 / 1=手动（控制压缩机/冷凝风机/EXV） | 0 |
 | 4x220（hr[219]） | `MANUAL_COMP_THROTTLE` | u16 | 手动压缩机油门 0 或 48-2047 | 1000 |
 | 4x221（hr[220]） | `MANUAL_COND_FAN_THROTTLE` | u16 | 手动冷凝风机油门 0 或 48-2047 | 1000 |
-| 4x222（hr[221]） | `EVAP_FAN_USER_THROTTLE` | u16 | 蒸发风机油门 48-2047（RUNNING 期间始终生效） | 1500 |
+| 4x222（hr[221]） | `EVAP_FAN_USER_THROTTLE` | u16 | 蒸发风机油门 48-2047（RUNNING 自动模式始终生效；手动模式非 RUNNING 也生效） | 1500 |
 | 4x223（hr[222]） | `MANUAL_EXV_PCT` | u16 | 手动 EXV 开度 0-1000（0.1 倍率） | 300 (30%) |
 
 > **地址沿革**：Step5a 旧映射 hr9/hr11-14 → Step6 映射 hr10/hr12-15 →
@@ -886,7 +886,9 @@ RUNNING_THERMO_OFF = 3  # R4: 达到设定，压缩机停
 
 **说明**：
 - 0x2=1 时，压缩机、冷凝风机、EXV 受 4x220/4x221/4x223 控制，容量环和冷凝压力环输出无效
-- 4x222 蒸发风机在 RUNNING 期间**始终生效**，不受 0x2 控制
+- 手动覆盖不要求 `sys_mode == RUNNING`；`SAFE_STOP` 且 `SYSTEM_ENABLE=0` 时，系统报警不阻止手动 EXV 定位；压缩机/风机仍保持禁用
+- `SYSTEM_ENABLE=1` 时，整机故障/通信保护仍按原规则生效；无论使能状态，`MODE_STOPPING` 和 EXV 驱动器自身故障始终阻止手动 EXV 输出
+- 4x222 蒸发风机在 RUNNING 自动模式期间**始终生效**；手动模式在非 RUNNING 状态也使用该值
 - 手动模式仍受保护逻辑约束（高压/过流等仍触发停机）
 - 手动模式下按转速环开关选择开环或闭环；开启时执行转速反馈约束，关闭时不提供转速反馈约束
 
@@ -894,7 +896,9 @@ RUNNING_THERMO_OFF = 3  # R4: 达到设定，压缩机停
 
 - 手动油门经设备模块限幅在 `[48, 2047]`（停机为 0）
 - **转速约束依赖对应转速环开关**：手动模式下开关仍由操作者控制。开启时，手动基础油门映射为目标转速并由反馈环调节；关闭时手动油门开环直发，不提供转速反馈约束。保留该开关是为了允许现场按需要选择开环/闭环，手动模式不强制切换开关状态。
-- supervisor 禁用时（`comp_enable=False`），手动指令无效
+- 待机手动 EXV 在 `SYSTEM_ENABLE=0` 时不受系统 `error_reg` 报警及重试锁定阻止，但 EXV 驱动器故障和 `STOPPING` 仍优先；压缩机/风机仍要求 `SYSTEM_ENABLE=1`
+- `MODE_STOPPING` 期间由停机序列接管，手动值不得覆盖停机目标
+- EXV 控制循环首次启动时仍执行 homing；运行中切换手动模式只切换目标，不会重新 homing。
 
 ---
 

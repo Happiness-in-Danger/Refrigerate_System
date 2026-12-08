@@ -239,14 +239,14 @@ stateDiagram-v2
 |---|---|---|---|
 | `MODE_BOOT` | 0 | 全禁用 | 上电初始 |
 | `MODE_SELF_TEST` | 1 | 全禁用 | 外设自检占位；Step3 直接通过 |
-| `MODE_SAFE_STOP` | 2 | 全禁用 | 默认待机；`_all_outputs_off()` |
+| `MODE_SAFE_STOP` | 2 | 默认全禁用；符合联锁条件时可按手动指令开放 | 默认待机；手动待机不进入自动启动时序 |
 | `MODE_STARTUP` | 3 | 按 S1-S6 逐步使能 | 6 道准入通过 |
 | `MODE_RUNNING` | 4 | 三环控制 | S6 完成 |
 | `MODE_ALARM` | 5 | **保持最后联锁值继续运行** | 有可恢复故障位；⚠ 见 §10 |
 | `MODE_STOPPING` | 6 | 按 N/E 时序收尾 | 正常停机 / 故障停机 |
 | `MODE_DEGRADED` | 7 | 待定 | 自检失败降级（预留） |
 
-**`SAFE_STOP` 里的输出**（`_all_outputs_off()`）：
+**`SAFE_STOP` 里的输出**：默认由 `_all_outputs_off()` 全部禁用。若手动模式开启且 `SYSTEM_ENABLE=0`，系统报警不阻止 EXV 按手动开度运行；压缩机/风机仍禁用。EXV 驱动器自身故障和 `STOPPING` 仍阻止动作。`SYSTEM_ENABLE=1` 时，整机故障和通信保护按原规则生效。
 
 ```text
 comp_enable=False, comp_throttle_cmd=0
@@ -260,6 +260,8 @@ exv_enable=False, exv_target_pct=0.0
 ## 5. 阶段 E：启动准入（`SAFE_STOP → STARTUP`）
 
 `supervisor.tick()` 在 `SAFE_STOP` 中每 100ms 检查一次，只有以下 6 道门全部通过才会进入 `STARTUP`：
+
+> 若 `MANUAL_MODE_ENABLE=1`，且手动待机联锁通过，SAFE_STOP 保持待机并按手动设定使能执行器，不进入自动启动流程。
 
 ```mermaid
 flowchart TD
@@ -316,10 +318,10 @@ flowchart TD
     S2T -- 否 --> S2
     S2T -- 是 --> F2
 
-    S3["S3 EXV 定位<br/>exv_enable=True<br/>target=EXV_START_POS（30%）"]
+    S3["S3 EXV 定位<br/>exv_enable=True<br/>target=启动开度（手动时为 4x223）"]
     S3 --> S3F{"ST_VALVE_FAULT = 1 ?"}
     S3F -- 是 --> F3["锁存 EXV_FAULT<br/>SAFE_STOP"]
-    S3F -- 否 --> S3P{"|实际开度 - 30%| ≤ 2% ?"}
+    S3F -- 否 --> S3P{"|实际开度 - 目标开度| ≤ 2% ?"}
     S3P -- 是 --> S4
     S3P -- 否 --> S3T{"S3 已超过 10s ?"}
     S3T -- 否 --> S3
@@ -361,7 +363,7 @@ flowchart TD
 | S0 | 锁存启动请求，`startup_stage=1` | 进入 STARTUP 后的第一拍 | — | — |
 | S1 | 冷凝风机，油门 `COND_FAN_START_THROTTLE=1000` | `ST_ESC2_RPM > 100` | `S1_TIMEOUT_MS=10000` | `COND_FAN_FAULT` |
 | S2 | 蒸发风机，油门 `EVAP_FAN_START_THROTTLE=800` | `ST_ESC1_RPM > 100` | `S2_TIMEOUT_MS=10000` | `EVAP_FAN_FAULT` |
-| S3 | EXV 到 `EXV_START_POS=30%` | 到位误差 ≤ 2% | `S3_TIMEOUT_MS=10000` | `EXV_FAULT` |
+| S3 | EXV 到 `EXV_START_POS=30%`；手动模式到 `MANUAL_EXV_PCT` | 与实际目标误差 ≤ 2% | `S3_TIMEOUT_MS=10000` | `EXV_FAULT` |
 | S4 | 先等 `delay_slots[1]=5s`，再压缩机 1200 油门 | `ST_MOTOR_SPEED > 100` | `S4_TIMEOUT_MS=20000` | `COMPRESSOR_FAULT` |
 | S5 | 模式 0：定速保持 10s；模式 1：15s 延时 + 10s 稳定性窗口 | 见上图 | `S5_TIMEOUT_MS=30000` | `COMPRESSOR_FAULT` |
 | S6 | 进入 RUNNING，初始化外环油门基值 | `sys_mode=RUNNING` | — | — |
@@ -401,8 +403,8 @@ sequenceDiagram
     DL->>ST: state_data[20] = ESC1 rpm
     SV->>ST: 读 ST_ESC1_RPM，>100 → S3
     SV->>ST: S3：exv_enable=True, target=30%
-    Note over EX: 首次 ENABLE=1 时先 homing（约 3.5s）<br/>然后才进入 PID/阀门循环
-    EX->>EX: 按 max_delta=8%/次向 30% 移动
+    Note over EX: 控制循环首次启动时先 homing（约 3.5s）<br/>运行中切换手动模式不重新 homing
+    EX->>EX: 按 max_delta=8%/次向 30% 目标移动
     EX->>ST: ST_VALVE_POS 更新
     SV->>ST: |POS-30%| ≤ 2% → S4
     SV->>SV: 等 delay_slots[1]=5s
@@ -584,10 +586,11 @@ il.cond_fan_throttle_cmd = state.cond_fan_throttle_base  # 冷凝压力环输出
 
 设备层再各自处理：
 
-- **压缩机**：手动模式 0x2=1 时用 `4x220` 覆盖；否则用联锁油门；转速环可叠加修正。
-- **冷凝风机**：手动模式用 `4x221` 覆盖；`ACT_COND_FAN_MAX` 时强制 2047。
-- **蒸发风机**：RUNNING 期间**始终**读 `EVAP_FAN_USER_THROTTLE`（4x222），不跟随联锁油门。
-- **EXV**：RUNNING 自动走过热度 PID；手动模式用 `4x223`；启动/停机由 `exv_target_pct` 直接定位。
+- **压缩机**：手动模式 0x2=1 且非 STOPPING 时用 `4x220` 覆盖；否则用联锁油门；转速环可叠加修正。
+- **冷凝风机**：手动模式且非 STOPPING 时用 `4x221` 覆盖；`ACT_COND_FAN_MAX` 时强制 2047。
+- **蒸发风机**：RUNNING 自动模式**始终**读 `EVAP_FAN_USER_THROTTLE`（4x222）；手动模式在非 RUNNING 状态也使用该值。
+- **EXV**：RUNNING 自动走过热度 PID；手动模式且非 STOPPING 时用 `4x223`；启动/停机由 `exv_target_pct` 直接定位。
+- 所有手动覆盖仍要求对应 `*_enable=True`；`SYSTEM_ENABLE=0` 触发的停机序列优先于手动值。
 
 ### 7.5 进入 ALARM 与恢复
 
@@ -669,7 +672,7 @@ flowchart TD
 | Modbus 镜像 | 200ms | `sync_loop(period_ms=200)` |
 | 参数落盘防抖 | 30s | `SAVE_DEBOUNCE_MS` |
 | Modbus 通讯断停机 | 60s | `MODBUS_TIMEOUT_S` |
-| EXV homing | 约 3.5s（750ms + 2000ms + 750ms） | `TMC2209.homing()` |
+| EXV homing | 控制循环首次启动约 3.5s（750ms + 2000ms + 750ms）；运行中切换手动模式不重新 homing | `TMC2209.homing()` |
 | S1/S2 超时 | 10s | `S1_TIMEOUT_MS` / `S2_TIMEOUT_MS` |
 | S3 超时 | 10s | `S3_TIMEOUT_MS` |
 | S4 超时 | 20s（含 5s EXV→压缩机延时） | `S4_TIMEOUT_MS` |
@@ -695,8 +698,8 @@ flowchart TD
 
 2. **⚠ S3 超时余量可能不足**
    - 首次 `ENABLE=1` 后 `Exv.run()` 先做 homing（约 3.5s），然后才进入 PID/阀门循环。
-   - 直接定位时每次最多移动 `control_params["max_delta"]=8%`；每次移动耗时约 `750ms + 40步/40Hz + 750ms ≈ 2.5s`。
-   - 从 0% 到 30% 约需 4 次移动 ≈ 10s，加上 homing 3.5s，总计约 13.5s；而 `S3_TIMEOUT_MS=10000`。
+   - 直接定位每次最多移动 `control_params["max_delta"]=8%`；每次移动约 `750ms + 40步/40Hz + 750ms ≈ 2.5s`。
+   - 从 0% 到 30% 约需 4 次移动 ≈ 10s，加 homing 约 13.5s，而 `S3_TIMEOUT_MS=10000`。
    - 现场若从全关启动且 S3 反复超时，可调整 `max_delta`、`EXV_START_POS`、`S3_TIMEOUT_MS`，或在使能前提前 homing。
 
 3. **⚠ ALARM 期间联锁不刷新**

@@ -38,8 +38,8 @@ flowchart LR
 | 备用电流 | PA5，`pyb.ADC` | 输入 | `board.adc_backup` | 资源已创建；当前 `reads_async()` 未采样该通道 |
 | 流量开关 | 当前无已确认 MCU 引脚 | 输入 | `board.di_flow` → `state_data[ST_FLOW_SWITCH]` | 软件占位，不是实体 DI；`FLOW_ENABLE` 当前应保持 0 |
 | Pico / ESC 通信 | UART6，921600 baud | 双向 | `HAL/Driver.py`、`main.DriverLink()` | 命令帧 `0xA5`，状态帧 `0x5A`；MCU 到 Pico 的 UART 引脚复用/接插件脚位需以目标板原理图确认 |
-| EXV 步进脉冲 | TIM4 CH2 → PD13 (STEP) | 输出 | `EXV/TMC2209.py` | 运行代码配置；STEP 脉冲频率/步数由 EXV 驱动层控制 |
-| EXV 方向/使能 | PE10 (DIR)、PE12 (EN) | 输出 | `EXV/EXV.py` 创建 TMC2209 实例 | DIR：1 开阀、0 关阀；EN：低有效 |
+| EXV 步进脉冲 | PD13 (STEP)：普通移动 TIM4 更新中断 GPIO；homing TIM4 CH2 PWM | 输出 | `EXV/TMC2209.py` | 普通移动按目标脉冲数停止；homing 恢复 300Hz PWM/2s |
+| EXV 方向/使能 | PE10 (DIR)、PE12 (EN) | 输出 | `EXV/EXV.py` 创建 TMC2209 实例 | DIR：1 开阀、0 关阀；EN 低有效，总使能/手动待机期间保持，不在每次动作后关闭 |
 | TMC2209 单线 UART | UART7，115200 baud；PE7/PE8 (TX/RX) | 双向 | `EXV/TMC2209.py` | TX/RX 通过 1kΩ 电阻连接实现单线半双工 |
 | HMI Modbus RTU | UART8，9600、8N1、RS485 转接板 | 双向 | `Display_Touch/modbus_slave.py` | 当前 `DE_PIN=None`，方向切换由转接板自动处理 |
 | 测试显示屏 | UART1，115200 | 输出 | `Display_Touch/Display.py` | 测试屏协议；不是正式 Modbus HMI 通道 |
@@ -88,7 +88,7 @@ flowchart LR
 过热度/启动阶段/手动设定
   → EXV/Valve_CRTL.py（目标或 PID 增量）
   → EXV/EXV.py（百分比 ↔ 0…500 步）
-  → TMC2209：UART7 配置驱动，TIM4_CH2/PD13 输出 STEP，PE10 输出 DIR，PE12 输出 EN
+  → TMC2209：UART7 配置驱动，普通移动由 TIM4 更新中断翻转 PD13 STEP，homing 使用 TIM4 CH2 300Hz PWM，PE10 输出 DIR，PE12 输出 EN
   → 步进阀
   → 软件位置估算 state_data[ST_VALVE_POS / ST_VALVE_POS_STEPS]
   → Modbus 3x12 当前开度、3x13 目标开度

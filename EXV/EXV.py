@@ -76,6 +76,7 @@ DIR_CLOSE = 0
 # ─── 阀体参数（三花 DPF TS1）────────────────────────────────
 FULL_STROKE   = 500              # 全行程步数
 STEPS_PER_PCT = FULL_STROKE / 100  # 5步 = 1%
+MOVE_FREQ_HZ  = 40               # 定位动作频率；homing 使用独立的 300Hz
 
 # ─── 驱动器实例 ──────────────────────────────────────────────
 _motor = TMC2209(
@@ -92,18 +93,22 @@ _motor = TMC2209(
 
 # ─── 位置追踪（步数）────────────────────────────────────────
 # 0 = 全关，FULL_STROKE = 全开
-# 上电后必须先调用 homing() 才有效
+# 控制循环首次启动前必须 homing() 校准位置；运行中切换手动模式不重新 homing
 _position   = 0
 _move_count = 0
 # REHOME_INTERVAL = 20    # 每20次动作归零一次
 
 
 # ════════════════════════════════════════════════════════════
-# 位置查询
+# 驱动使能状态由 Valve_CRTL 统一管理；单次移动不切换 EN。
 # ════════════════════════════════════════════════════════════
 
+def set_enabled(enabled: bool):
+    _motor.set_enabled(enabled)
+
+
 def get_position_steps() -> int:
-    """当前位置（步数，0~500）"""
+    """当前位置（步数，0~FULL_STROKE）"""
     return _position
 
 def get_position_pct() -> float:
@@ -154,7 +159,7 @@ async def homing() -> bool:
     global _position, _move_count
     if not check_health():
         return False
-    print("[EXV] homing...")
+    print("[EXV] homing: 300Hz × 2000ms")
     ok = await _motor.homing()
     if ok:
         _position = 0
@@ -218,7 +223,7 @@ async def move_to_pct(target_pct: float, freq: int = 40,
         return await close_steps(abs(delta), freq, energize_ms)
     return True
 
-async def move_delta_pct(delta_pct: float, freq: int = 40,
+async def move_delta_pct(delta_pct: float, freq: int = MOVE_FREQ_HZ,
                          energize_ms: int = 750) -> bool:
     """
     按开度增量移动（PID输出直接传入）

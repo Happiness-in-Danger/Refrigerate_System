@@ -387,7 +387,7 @@ class UartLink:
 
         职责：
         - erpm → rpm 换算（根据 state.ESC_TELEMETRY_CFG 列表配置）
-        - 电压/电流按配置倍率转换后 ×10 写入
+        - 电压/电流按配置倍率转换后以 V/A 工程值写入
         - 无效通道 / 链路断 / 配置禁用字段写 999
         """
         if not self.link_ok:
@@ -408,6 +408,14 @@ class UartLink:
             erpm_scale = cfg.get("erpm_scale", 1.0) or 1.0
             voltage_scale = cfg.get("voltage_scale", 1.0) or 1.0
             current_scale = cfg.get("current_scale", 1.0) or 1.0
+            # Pico 选择来源互斥：BDShot 有效时 V/I/T 来自 BDShot/EDT；
+            # BDShot 无效时才由 KISS 回退。不能只看 kiss_valid 丢弃 BDShot。
+            aux_source_valid = status.bidir_valid or status.kiss_valid
+            aux_data_valid = (
+                status.voltage != 0 or status.current != 0 or
+                status.temperature != 0
+            )
+            aux_valid = aux_source_valid and aux_data_valid
 
             # erpm → rpm 换算（可配置）
             if cfg.get("erpm", True) and status.raw_erpm != 0 and status.bidir_valid:
@@ -416,29 +424,29 @@ class UartLink:
                 rpm = 999
 
             # 温度
-            if cfg.get("temp", True) and status.kiss_valid:
+            if cfg.get("temp", True) and aux_valid:
                 temp = status.temperature
             else:
                 temp = 999
 
-            # 电压：帧内已是 V，按配置倍率后 ×10 写入
-            if cfg.get("voltage", True) and status.kiss_valid:
-                voltage = int(status.voltage * voltage_scale * 10)
+            # 电压：帧内已是 V，按配置校准倍率写入工程值
+            if cfg.get("voltage", True) and aux_valid:
+                voltage = status.voltage * voltage_scale
             else:
                 voltage = 999
 
-            # 电流：帧内已是 A，按配置倍率后 ×10 写入；ESC1/ESC2 由 ACS712 统一采样
-            if (cfg.get("current", True) and status.kiss_valid and
-                    status.current != 0 and esc_id not in (1, 2)):
-                current = int(status.current * current_scale * 10)
+            # 电流：帧内已是 A，按配置倍率写入；ESC1/ESC2 由 ACS712 统一采样
+            if (cfg.get("current", True) and aux_valid and
+                    esc_id not in (1, 2)):
+                current = status.current * current_scale
             else:
                 current = 999
 
             # 写入 state_data[16-31]
             state_module.state_data[base_idx + 0] = rpm       # 反馈机械 rpm
             state_module.state_data[base_idx + 1] = temp      # 温度 (°C)
-            state_module.state_data[base_idx + 2] = voltage   # 电压×10
-            state_module.state_data[base_idx + 3] = current   # 电流×10
+            state_module.state_data[base_idx + 2] = voltage   # V
+            state_module.state_data[base_idx + 3] = current   # A
 
 
 # ================= 使用示例 =================

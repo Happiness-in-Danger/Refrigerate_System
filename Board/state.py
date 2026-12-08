@@ -139,8 +139,8 @@ cond_fan_throttle_base = 0   # 冷凝压力环输出（油门绝对值）
 # ESC0（压缩机）
 ST_ESC0_RPM           = 16   # 压缩机反馈转速 (rpm)
 ST_ESC0_TEMP          = 17   # ESC 温度 (°C)
-ST_ESC0_VOLTAGE       = 18   # 母线电压 (×10 V，如 240 = 24.0V)
-ST_ESC0_CURRENT       = 19   # 相电流 (×10 A，如 150 = 15.0A)
+ST_ESC0_VOLTAGE       = 18   # 母线电压 (V)
+ST_ESC0_CURRENT       = 19   # 相电流 (A)
 
 # ESC1（蒸发风机）
 ST_ESC1_RPM           = 20   # 蒸发风机反馈转速 (rpm)
@@ -513,6 +513,7 @@ supervisor_interlocks = {
     "cond_fan_throttle_cmd": 0,     # 冷凝风机油门值 48-2047，停机为 0
     "exv_enable":           False,
     "exv_target_pct":       0.0,    # EXV 开度百分比 0.0-100.0
+    "manual_exv_standby_enable": False,  # SAFE_STOP 手动 EXV 独立于 SYSTEM_ENABLE
 }
 
 # ────────────────────────────────────────────────────────────
@@ -609,15 +610,21 @@ fan_speed_loop_params = {
 # 按用户拍板：保持油门值语义，不改成转速；设备模块内部映射到目标转速
 # ────────────────────────────────────────────────────────────
 manual_params = {
-    "MANUAL_MODE_ENABLE": 0,        # 0=自动 / 1=手动（控制压缩机/冷凝风机/EXV）
+    "MANUAL_MODE_ENABLE": 0,        # 0=自动 / 1=手动；不要求 RUNNING，停机/故障联锁优先
     "MANUAL_COMP_THROTTLE": 1000,      # 手动压缩机油门值 48-2047，停机为 0
     "MANUAL_COND_FAN_THROTTLE": 1000,  # 手动冷凝风机油门值 48-2047，停机为 0
     "MANUAL_EXV_PCT": 30.0,         # 手动 EXV 开度 (%)
 }
+# 手动油门必须在手动模式开启后显式写入才可执行，避免沿用寄存器旧值自动启动。
+manual_throttle_armed = {
+    "comp": False,
+    "cond_fan": False,
+    "evap_fan": False,
+}
 
 # ────────────────────────────────────────────────────────────
 # Step5a: 蒸发风机用户设定
-# 对应 Modbus hr[221]（4x222），RUNNING 期间始终生效（不受 MANUAL_MODE_ENABLE 控制）
+# 对应 Modbus hr[221]（4x222）：RUNNING 自动模式始终生效；手动模式非 RUNNING 也生效
 # 按用户拍板：保持油门值语义；设备模块内部映射到目标转速
 # ────────────────────────────────────────────────────────────
 evap_fan_user_params = {

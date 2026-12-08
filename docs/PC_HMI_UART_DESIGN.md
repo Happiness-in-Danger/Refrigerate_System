@@ -305,7 +305,7 @@ MicroPython 协程是协作式的，三个协程与控制协程共用一个线�
 ## 8. 安全与运行
 
 - **链路超时**：只有 `ST_SYSTEM_ENABLE` 为 1 时才判断。系统运行期间，若超过 3 秒没有收到合法命令行（含 `P`），`hmi_watchdog` 把 `ST_SYSTEM_ENABLE` 置为 0，由现有 supervisor 执行正常停机，与停机命令的路径一致。不设置故障位，不锁存。系统处于停机状态时不判断超时。
-- **超时时清除手动模式**：触发超时停机时，同时把 `MANUAL_MODE_ENABLE` 置为 0（只清开关，不改手动油门和开度的数值）。这样重连后不会遇到手动输出仍然有效。手动模式下 `SYSTEM_ENABLE=0` 的实际行为已核对（Q9 关闭）：supervisor 在 STARTUP、RUNNING、ALARM 任一状态见到 `SYSTEM_ENABLE=0` 都进入 STOPPING 正常停机（`Alarm/supervisor.py:719,735,755`）；压缩机、冷凝风机、EXV 的手动覆盖要求 `MANUAL_MODE_ENABLE=1` 且处于 `MODE_RUNNING`（`Compressor/control.py:151-153`、`Condenser/control.py:140-142`、`EXV/Valve_CRTL.py:125-127`），进入 STOPPING 后不再套用，所以停机序列不会被手动值干扰。**蒸发风机例外**：RUNNING 且使能时始终读取 `EVAP_FAN_USER_THROTTLE`，不受 `MANUAL_MODE_ENABLE` 控制（`Evaporator/control.py:58-61`）；它同样只在 RUNNING 内生效，停机时由联锁油门接管。超时时清除 `MANUAL_MODE_ENABLE` 仍然保留，目的是防止下次启动进入 RUNNING 后立刻套用旧的手动值。
+- **手动待机与超时**：在 `SAFE_STOP` 且 `SYSTEM_ENABLE=0` 时，系统报警和重试锁定不阻止手动 EXV 定位；EXV 驱动器自身故障和 `STOPPING` 仍优先。压缩机/风机仍需 `SYSTEM_ENABLE=1`，且总使能开启时原有整机保护继续生效。HMI 超时停机时会清除 `MANUAL_MODE_ENABLE`，因此超时后 EXV 手动输出也会停止。
 - **合法命令行**：能被识别、格式正确、需要校验的命令校验通过。噪声字符、校验错误的行、超长行不刷新心跳时间。这比“任何字符”更严格，是修订 10 对原决定的收紧。
 - **心跳频率**：PC 每 0.5 秒发一次 `P`，3 秒内有 6 次机会，单次延迟不会触发停机。
 - **心跳反映界面存活**：PC 界面主线程每 0.5 秒更新一个“存活”时间戳；串口线程只在该时间戳不超过 1.5 秒时才发 `P`。串口线程不自行周期性发送其他命令，所以界面卡死时固件会收不到合法命令行而停机。
@@ -410,7 +410,7 @@ MicroPython 协程是协作式的，三个协程与控制协程共用一个线�
 | Q6 | `aggr_mode` 的表示方式 | 已确认：界面用下拉框，1 关闭（`off`）、2 比例（`proportional`）、3 目标时间（`togoal`），默认 3，协议传 1/2/3 |
 | Q7 | PC→MCU 的写类命令加行尾校验 | 已确认：`W`、`A`、`R` 设定/清除加 `*XX`（XOR），见 7.2 |
 | Q8 | PID 参数在运行中修改是否需要重置积分项或在周期边界生效 | 待实机观察 |
-| Q9 | 手动模式下 `SYSTEM_ENABLE=0` 时，supervisor 是否会停掉手动油门和手动 EXV | 已核对关闭（2026-11-24 复核）：`SYSTEM_ENABLE=0` 在 STARTUP、RUNNING、ALARM 都进入 STOPPING 正常停机（`Alarm/supervisor.py:719,735,755`），SAFE_STOP 下不启动（:697）。压缩机、冷凝风机、EXV 的手动覆盖要求 `MANUAL_MODE_ENABLE=1` 且 RUNNING，停机中不再套用。蒸发风机例外：RUNNING 且使能时始终读 `EVAP_FAN_USER_THROTTLE`，不受手动开关控制。见第 8 节 |
+| Q9 | 手动模式下 `SYSTEM_ENABLE=0` 时，supervisor 是否会停掉手动油门和手动 EXV | 更新：运行状态下 `SYSTEM_ENABLE=0` 仍先进 STOPPING，停机序列期间手动值不覆盖；进入 SAFE_STOP 后，系统报警不阻止手动 EXV 定位，但 EXV 驱动器故障仍阻止，压缩机和风机保持禁用。HMI 超时时会同时清除手动模式。 |
 | Q10 | 固件故障事件记录：约 16 条环形缓冲，含运行毫秒、故障位、关键值，用 `L` 命令读取；`S` 增加 `UPTIME_MS` | 待确认，暂不实现 |
 | Q11 | 噪声容错：无法识别首字符的行静默丢弃；错误回复限速（每秒最多 2 条） | 待确认，暂不实现 |
 | Q12 | `W` 成功后的 `Q` 防抖（PC 端最后一次 `OK` 后 300 ms 再发），以及支持 `Q <符号>` 单点读取 | 待确认，暂不实现 |

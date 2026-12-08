@@ -3,7 +3,8 @@
 #
 # 按工作区设计口径：
 # - supervisor_interlocks 保持油门值语义（*_throttle_cmd）
-# - RUNNING 期间始终读取 hr13 用户油门（EVAP_FAN_USER_THROTTLE）
+# - RUNNING 自动模式始终读取 hr13 用户油门（EVAP_FAN_USER_THROTTLE）
+# - 手动模式在非 RUNNING 状态也使用该用户油门；STOPPING 由停机序列接管
 # - 设备模块内部实现转速环，根据 ST_ESC1_RPM 反馈调节油门
 # - 故障检测：使能且有目标转速但反馈 rpm 无效/过低时置 ST_EVAP_FAN_FAULT
 
@@ -101,8 +102,14 @@ async def Evaporator():
         il = state.supervisor_interlocks
         enabled = il["evap_fan_enable"]
 
-        # RUNNING 期间始终读 hr13 用户设定；其它阶段服从 supervisor
-        if state.sys_mode == state.MODE_RUNNING and enabled:
+        # 手动模式或 RUNNING 自动模式读 hr13；使能联锁和 STOPPING 序列优先。
+        if (enabled and state.sys_mode != state.MODE_STOPPING and
+                state.manual_params.get("MANUAL_MODE_ENABLE", 0)):
+            throttle_cmd = (
+                state.evap_fan_user_params.get("EVAP_FAN_USER_THROTTLE", 0)
+                if state.manual_throttle_armed["evap_fan"] else 0)
+        elif (enabled and state.sys_mode != state.MODE_STOPPING and
+              state.sys_mode == state.MODE_RUNNING):
             throttle_cmd = state.evap_fan_user_params.get("EVAP_FAN_USER_THROTTLE", 0)
         else:
             throttle_cmd = il["evap_fan_throttle_cmd"]

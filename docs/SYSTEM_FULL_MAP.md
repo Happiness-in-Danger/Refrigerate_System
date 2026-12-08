@@ -42,9 +42,9 @@ B. main()（import 完成后）
 C. 自动进入待机（无需人工；时机受 Sensor 首轮初始化影响，通常数百 ms 内）
    tick#1：BOOT(0) → SELF_TEST(1)
    tick#2：tick#1 之后约 100ms → SELF_TEST(1) → SAFE_STOP(2)
-   SAFE_STOP 实际输出：comp/evap/cond/exv enable=False，全部 throttle=0
+   SAFE_STOP 默认全输出禁用；SYSTEM_ENABLE=0 时手动 EXV 不受系统 error_reg 报警/重试锁定阻止；EXV 驱动器故障和 STOPPING 仍优先；压缩机/风机保持禁用
    仍在运行：Sensor 200ms、Modbus 从机、Display 1s、参数落盘 1s、保护 tick 100ms
-   尚未执行：EXV homing（要等第一次 ENABLE=1 后由 Exv.run() 执行）
+   尚未执行：EXV 控制循环首次启动时 homing；已运行时切换手动模式不重新 homing
         │
         ▼ 等待 coil 0x1（显示地址 1 / coils[0]）= 1
 D. 启动准入（每 100ms 重查；任一拒绝都留在 SAFE_STOP，不进入 STARTUP）
@@ -130,19 +130,19 @@ I. SAFE_STOP 与复位
 | S0 | 锁存启动请求，`startup_stage=1` | 进入 STARTUP 后第一拍 | — | — |
 | S1 | 冷凝风机，`4x122=1000` | `ST_COND_FAN_FAULT=0` 且 `3x215>100` | 10s | `COND_FAN_FAULT`（1x4） |
 | S2 | 蒸发风机，`4x123=800` | `ST_EVAP_FAN_FAULT=0` 且 `3x211>100` | 10s | `EVAP_FAN_FAULT`（1x3） |
-| S3 | EXV 到 `4x120=30.0%` | `ST_VALVE_FAULT=0` 且 `3x12` 与 30% 误差 ≤2% | 10s | `EXV_FAULT`（1x1） |
+| S3 | EXV 到 `4x120=30.0%`；手动模式到 `4x223` | `ST_VALVE_FAULT=0` 且 `3x12` 与实际目标误差 ≤2% | 10s | `EXV_FAULT`（1x1） |
 | S4 | 先等 `4x101=5s`，再压缩机 `4x121=1200` | `3x201>100` | 20s（含 5s 延时） | `COMPRESSOR_FAULT`（1x2） |
 | S5 | 模式 0：定速保持；模式 1：15s 延时 + 10s 窗口 | 模式 0 连续 10s；模式 1 窗口内波动 ≤ `4x152=100rpm` | 30s | `COMPRESSOR_FAULT`（1x2） |
 | S6 | `sys_mode=RUNNING`，子状态 R1 | 进入 RUNNING | — | — |
 
 > **S5 余量**：模式 1 正常需要 15s + 10s = 25s，离 30s 超时只剩约 5s；若窗口因转速不稳反复重开，可能触发 S5 超时。  
-> **S3 与 homing**：第一次 `ENABLE=1` 后 `Exv.run()` 先 homing（约 3.5s），再执行 30% 定位；S3 的 10s 超时是从进入 S3 开始算的，详见 §5.2。
+> **S3 与 homing**：EXV 控制循环首次启动时 `Exv.run()` 先 homing（约 3.5s），之后启动/手动目标定位；运行中切换手动模式不会重复 homing。S3 的 10s 超时是从进入 S3 开始算的，详见 §5.2。
 
 ### 0.4 六个容易误读的边界
 
 1. **上电不会自动运行**：上电只走到 `SAFE_STOP`。必须写 `coil 0x1=1`，并通过 6 道准入，才会进入 `STARTUP`。只写 PID/保护参数而不写 0x1，系统会一直待机。  
    （本节的「上电 / 复位」指 MCU 复位或重新上电，不是 `coil 0x7` 故障复位。）
-2. **`SAFE_STOP` 不是断电**：Sensor、Modbus 从机、Display、参数落盘、100ms 保护扫描都还在跑；只是 ESC0-3 禁用、联锁输出归零。EXV 也**不会在上电时 homing**，要等第一次 `ENABLE=1` 才执行。
+2. **`SAFE_STOP` 不是断电**：Sensor、Modbus 从机、Display、参数落盘、100ms 保护扫描都还在跑。默认 ESC0-3 禁用、联锁输出归零；`SYSTEM_ENABLE=0` 时系统报警不阻止手动 EXV 定位，但 EXV 驱动器自身故障仍阻止；压缩机/风机保持禁用。EXV 控制循环首次启动时会 homing，运行中切换手动模式不重新 homing。
 3. **故障复位 ≠ 重新启动**：`coil 0x7` 只清可复位故障位和计时器。若 `ENABLE` 仍为 1 且 6 道准入通过，下一 100ms tick 会**自动**进入 STARTUP；若 `ENABLE=0`，则留在 SAFE_STOP 等 `coil 0x1=1`。正常停机后不需要复位。
 4. **正常停机的 N1 关阀是「名义动作」**：`_begin_normal_stop()` 会写 `exv_target_pct=0`，但 `Valve_CRTL` 的 PID/阀门循环在 `ENABLE=0` 时被门控，实际不会执行关阀。详见 §5.1。
 5. **`ALARM` 不是停机**：RUNNING 中只要出现可恢复故障位就进 `ALARM`，设备继续按最后一次联锁值运行；`ALARM` 期间 supervisor 不刷新外环基值，详见 §5.3。
@@ -252,7 +252,7 @@ flowchart TB
     D0["D0 S0 锁存<br/>触发: C6 通过<br/>动作: sys_mode=STARTUP(3)<br/>startup_stage=1<br/>点位: 3x100=3、3x101=1<br/>下一步: D1<br/>失败: 无"]
     D1["D1 S1 冷凝风机<br/>触发: D0<br/>动作: cond_fan_enable=True / 4x122=1000<br/>判据: ST_COND_FAN_FAULT=0 且 3x215 超过 100<br/>点位: 4x122 / 3x215 / 1x4<br/>下一步: D2<br/>失败: 10s → COND_FAN_FAULT"]
     D2["D2 S2 蒸发风机<br/>触发: D1<br/>动作: evap_fan_enable=True / 4x123=800<br/>判据: ST_EVAP_FAN_FAULT=0 且 3x211 超过 100<br/>点位: 4x123 / 3x211 / 1x3<br/>下一步: D3<br/>失败: 10s → EVAP_FAN_FAULT"]
-    D3["D3 S3 EXV 定位<br/>触发: D2<br/>动作: exv_enable=True / 4x120=30.0%<br/>首次 enable 先 homing 约 3.5s<br/>判据: ST_VALVE_FAULT=0 且 3x12 误差 ≤2%<br/>点位: 4x120 / 3x12 / 3x13 / 1x1<br/>下一步: D4<br/>失败: 10s → EXV_FAULT（见 §5.2）"]
+    D3["D3 S3 EXV 定位<br/>触发: D2<br/>动作: exv_enable=True / 4x120=30.0%<br/>首次启动 homing 约 3.5s；运行中手动切换不重复<br/>判据: ST_VALVE_FAULT=0 且 3x12 误差 ≤2%<br/>点位: 4x120 / 3x12 / 3x13 / 1x1<br/>下一步: D4<br/>失败: 10s → EXV_FAULT（见 §5.2）"]
     D4["D4 S4 压缩机软启<br/>触发: D3<br/>动作: 4x130 槽号取 4x101=5s<br/>comp_enable=True / 4x121=1200<br/>判据: 3x201 超过 100<br/>点位: 4x130 / 4x101 / 4x121 / 3x201 / 1x2<br/>下一步: D5 或 D6<br/>失败: 20s（含 5s）→ COMPRESSOR_FAULT"]
     D5["D5 S5 模式0 定速<br/>触发: D4 且 coil 0x8=0<br/>动作: 保持启动油门<br/>等待 ESC0 反馈连续有效<br/>判据: 连续 10s（COMP_HOLD_S）<br/>点位: 0x8 / 3x201<br/>下一步: D7<br/>失败: 30s → COMPRESSOR_FAULT"]
     D6["D6 S5 模式1 稳定性<br/>触发: D4 且 coil 0x8=1<br/>动作: 4x150=15s 延时<br/>4x151=10s 窗口 / 每 1s 采样<br/>判据: 窗口内 max-min ≤ 4x152=100rpm<br/>点位: 0x8 / 4x150-4x152 / 3x201<br/>下一步: D7<br/>失败: 30s → COMPRESSOR_FAULT"]
@@ -278,7 +278,7 @@ flowchart TB
     E7["E7 R3 LIMITED<br/>触发: 任一 L1 动作<br/>判据: limit_actions 含 0x01/0x02<br/>动作: 容量环禁升/降容<br/>点位: 3x223 / 4x185 / 4x186<br/>下一步: 限载解除 → R1<br/>失败: 条件持续保持 R3"]
     E8["E8 R4 THERMO_OFF<br/>触发: R1/R2 且 rpm≤下限<br/>且 3x4≤4x19 且 MIN_ON 满足<br/>动作: 压缩机停 / EXV 10% / 冷凝风机停<br/>蒸发风机保持 / comp、cond base=0<br/>点位: 4x200=180s / 4x201=300s<br/>下一步: 回差+MIN_OFF → R1<br/>失败: 无超时；R4 不更新外环"]
     E9["E9 ALARM<br/>触发: error_reg != 0xFFFFFFFF<br/>动作: 继续运行<br/>不刷新外环基值，保持最后联锁<br/>点位: 1x1-1x16 / 3x110 / 3x111<br/>下一步: 全部恢复 → RUNNING/R1<br/>失败: 锁存位需复位；持续报警可停机"]
-    E10["E10 手动模式<br/>触发: coil 0x2=1 且 RUNNING<br/>动作: 4x220/4x221/4x222/4x223 覆盖<br/>L1 COND_FAN_MAX 仍覆盖冷凝风机<br/>点位: 0x2 / 4x220-4x223 / 3x223<br/>下一步: E0<br/>失败: 非 RUNNING 不生效"]
+    E10["E10 手动模式<br/>触发: coil 0x2=1（不要求 RUNNING）<br/>动作: 4x220/4x221/4x222/4x223 覆盖<br/>L1 COND_FAN_MAX 仍覆盖冷凝风机<br/>点位: 0x2 / 4x220-4x223 / 3x223<br/>下一步: E0<br/>失败: 禁用联锁或 STOPPING 时不覆盖"]
     E0 --> E1
     E0 --> E2
     E0 --> E3
@@ -327,7 +327,7 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-    SAFE["SAFE_STOP<br/>全输出归零"]
+    SAFE["SAFE_STOP<br/>默认全输出归零<br/>硬联锁通过时可手动待机"]
     H1["H1 复位请求<br/>触发: 写 coil 0x7=1<br/>动作: coils[6]=1 → fault_reset_request<br/>回读自动清 0<br/>点位: 0x7 / coils[6]<br/>下一步: H2<br/>失败: 写 0 无效；非脉冲不保持"]
     H2["H2 复位受理<br/>触发: supervisor 下一 tick<br/>动作: 仅 SAFE_STOP/DEGRADED 受理<br/>清可复位位 / 驱动锁存 / 计时器<br/>点位: 1x1-1x16 / 1x100<br/>下一步: H3<br/>失败: RUNNING/STARTUP/STOPPING 拒绝"]
     H3["H3 复位后是否重启<br/>触发: H2 受理后<br/>动作: 重新走 C1-C6<br/>点位: 0x1 / 1x1-1x16 / 4x202<br/>下一步: ENABLE=1 且准入→D0<br/>失败: 否则留 B3；正常停机无需复位"]
@@ -385,7 +385,7 @@ flowchart TB
         direction LR
         M_BOOT["BOOT 0<br/>上电初始"]
         M_SELF["SELF_TEST 1<br/>自检占位"]
-        M_SAFE["SAFE_STOP 2<br/>全输出禁用<br/>默认待机"]
+        M_SAFE["SAFE_STOP 2<br/>默认全输出禁用<br/>硬联锁通过时允许手动 EXV"]
         M_START["STARTUP 3<br/>S0-S6"]
         M_RUN["RUNNING 4<br/>三环控制"]
         M_ALARM["ALARM 5<br/>可恢复报警<br/>继续运行"]
@@ -582,7 +582,7 @@ flowchart TB
         end
         subgraph PHW["硬件资源"]
             direction LR
-            PT_HW["UART1 115200 测试屏<br/>UART6 921600 Pico ESC<br/>UART7 115200 TMC2209<br/>UART8 9600 RS485 Modbus<br/>SPI1 500k CS=PG15 AD7124<br/>ADC PC2/PC3 压力 16bit<br/>ADC PA4/PA5 电流 12bit<br/>TIM4 CH2 PD13 STEP<br/>PE10 DIR / PE12 EN"]
+            PT_HW["UART1 115200 测试屏<br/>UART6 921600 Pico ESC<br/>UART7 115200 TMC2209<br/>UART8 9600 RS485 Modbus<br/>SPI1 500k CS=PG15 AD7124<br/>ADC PC2/PC3 压力 16bit<br/>ADC PA4/PA5 电流 12bit<br/>TIM4 更新中断/CH2 PD13 STEP<br/>PE10 DIR / PE12 EN（状态保持）"]
         end
     end
 
@@ -658,7 +658,7 @@ flowchart TB
 | 显示地址 | 代码索引 | 名称 | 默认 | 说明 |
 |---:|---|---|---:|---|
 | 0x1 | `coils[0]` | `SYSTEM_ENABLE` | 0 | 系统使能；写 1 才允许离开 SAFE_STOP |
-| 0x2 | `coils[1]` | `MANUAL_MODE_ENABLE` | 0 | 手动模式；仅 RUNNING 生效 |
+| 0x2 | `coils[1]` | `MANUAL_MODE_ENABLE` | 0 | 手动模式；不要求 RUNNING，禁用联锁/STOPPING 优先 |
 | 0x3 | `coils[2]` | `COMP_SPEED_LOOP_ENABLE` | 1 | 压缩机转速环 |
 | 0x4 | `coils[3]` | `COND_FAN_SPEED_LOOP_ENABLE` | 1 | 冷凝风机转速环 |
 | 0x5 | `coils[4]` | `EVAP_FAN_SPEED_LOOP_ENABLE` | 1 | 蒸发风机转速环 |

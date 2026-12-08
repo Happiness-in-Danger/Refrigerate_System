@@ -102,7 +102,7 @@ Refrigerate_System/
 | `Alarm/rules.py` | T2 | L0-L2 规则与 L1 限载规则（条件+解除+延时+动作+锁存） | 纯条件评估，不产生副作用 |
 | `EXV/Valve_CRTL.py` | T2 | 过热度 PID(1s) + 阀门执行(100ms) + 质量门禁 | 不删质量门禁；只写 ST_VALVE_FAULT 事件位 |
 | `EXV/EXV.py` | T1 | 阀门移动 API；B5：import 期建 `_motor` | 同上，不得写 error_reg |
-| `EXV/TMC2209.py` | T1 | UART7 单线通信 + TIM4 脉冲 | 协议固定，不改 |
+| `EXV/TMC2209.py` | T1 | UART7 单线通信 + 普通移动 TIM4 脉冲计数 + homing TIM4 CH2 PWM | 协议固定，不改 |
 | `HAL/PID_Plus.py` | T2 | 增量式 PID 纯算法 | **禁止重写**；MicroPython save/load 兼容已在 Step6 验证 |
 | `HAL/Driver.py` | T1 | UART6 921600 CRC8，4×ESC；**Step5a 新增**：`update_telemetry_to_state()` ESC 遥测换算与写入 | 协议与 Pico 强耦合，不改帧格式 |
 | `Display_Touch/modbus_slave.py` | T2 | FC 01/02/03/04/05/06/0F/10，标准四区映射 | PC/mock 协议已验证；UART8/RS485 目标机实测待完成 |
@@ -268,8 +268,8 @@ set_fault(name) / clear_fault(name) / is_fault(name)   # 仅 supervisor 可调
 | UART8 | Modbus RTU 从机 | 9600 + RS485 |
 | SPI1 | AD7124（5×PT100） | CS=PG15 |
 | ADC | PC2/PC3 压力（adc_direct，16-bit）、PA4 电流 / PA5 备用（pyb.ADC，12-bit） | — |
-| TIM4 CH2 | TMC2209 STEP | — |
-| GPIO | EXV DIR/EN | PE10 / PE12 |
+| TIM4 更新中断 / CH2 | 普通移动 STEP 脉冲计数/GPIO 翻转；homing 300Hz PWM | PD13 |
+| GPIO | EXV DIR/EN | PE10 / PE12；EN 状态保持 |
 
 ESC 分配：ESC0 压缩机 / ESC1 蒸发风机 / ESC2 冷凝风机 / ESC3 备用。
 

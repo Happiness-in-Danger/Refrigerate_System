@@ -6,6 +6,7 @@
 #   转速环（0.5s）：rpm_cmd <- throttle_base -> throttle_adjust -> ESC0
 # - supervisor 在 RUNNING 期间把 comp_throttle_base 复制到 interlocks
 # - 手动模式 0x2=1 时，容量环输出无效，由 4x220 直接覆盖
+# - 手动覆盖不要求 RUNNING，但仍需 supervisor 使能；STOPPING 由停机序列接管
 
 import time
 import uasyncio as asyncio
@@ -210,10 +211,11 @@ async def Compressor():
         # Step5b: 容量环（10s 周期）
         _update_capacity_loop(now_ms)
 
-        # 手动模式覆盖：仅 RUNNING 期间且 0x2=1 时，使用 4x220 手动油门
-        if (enabled and state.sys_mode == state.MODE_RUNNING and
-                state.manual_params.get("MANUAL_MODE_ENABLE", 0)):
-            throttle_cmd = state.manual_params.get("MANUAL_COMP_THROTTLE", 0)
+        # 手动模式覆盖：0x2=1 时使用 4x220；使能联锁和 STOPPING 序列优先。
+        if (state.manual_params.get("MANUAL_MODE_ENABLE", 0) and
+                state.sys_mode != state.MODE_STOPPING):
+            throttle_cmd = (state.manual_params.get("MANUAL_COMP_THROTTLE", 0)
+                            if state.manual_throttle_armed["comp"] else 0)
             # 手动模式下容量环输出保持，但不写入 interlocks
 
         # 目标转速

@@ -6,6 +6,7 @@
 #   转速环（0.5s）：rpm_cmd <- throttle_base -> throttle_adjust -> ESC2
 # - supervisor 在 RUNNING 期间把 cond_fan_throttle_base 复制到 interlocks
 # - 手动模式 0x2=1 时，冷凝压力环输出无效，由 4x221 直接覆盖
+# - 手动覆盖不要求 RUNNING，但仍需 supervisor 使能；STOPPING 由停机序列接管
 # - L1 高压限载 ACT_COND_FAN_MAX 强制全速
 
 import time
@@ -198,10 +199,12 @@ async def Condenser():
         # Step5b: 冷凝压力环（2s 周期）
         _update_pressure_loop(now_ms)
 
-        # 手动模式覆盖：仅 RUNNING 期间且 0x2=1 时，使用 4x221 手动油门
-        if (enabled and state.sys_mode == state.MODE_RUNNING and
-                state.manual_params.get("MANUAL_MODE_ENABLE", 0)):
-            throttle_cmd = state.manual_params.get("MANUAL_COND_FAN_THROTTLE", 0)
+        # 手动模式覆盖：0x2=1 时使用 4x221；使能联锁和 STOPPING 序列优先。
+        if (state.manual_params.get("MANUAL_MODE_ENABLE", 0) and
+                state.sys_mode != state.MODE_STOPPING):
+            throttle_cmd = (
+                state.manual_params.get("MANUAL_COND_FAN_THROTTLE", 0)
+                if state.manual_throttle_armed["cond_fan"] else 0)
 
         # L1 高压限载：强制全速（覆盖手动/自动）
         if state.limit_actions & state.ACT_COND_FAN_MAX:

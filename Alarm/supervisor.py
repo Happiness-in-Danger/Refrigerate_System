@@ -40,6 +40,11 @@ _s5_rpm_min = None           # 模式 1 窗口内最小转速
 _s5_rpm_max = None           # 模式 1 窗口内最大转速
 _s5_last_sample = None       # 模式 1 最近采样时刻
 
+# 临时交叉测试开关：False 时 S3 不自动开到 EXV_START_POS，并停住启动流程，
+# 避免测试阀位时继续启动压缩机。测试结束后改回 True。
+EXV_STARTUP_AUTO_OPEN_ENABLE = False
+_exv_test_hold_logged = False
+
 # 停机时序
 _stopping_start = None       # 停机序列起点
 _stopping_is_fault = False   # True=故障停机(8.3.3)，False=正常停机(8.3.2)
@@ -136,6 +141,7 @@ def _all_outputs_off():
     il["cond_fan_throttle_cmd"] = 0
     il["exv_enable"] = False
     il["exv_target_pct"] = 0.0
+    il["manual_exv_standby_enable"] = False
 
 
 def _enter_safe_stop(reason=""):
@@ -303,11 +309,13 @@ def _startup_tick(now_ms):
     """启动时序单步；返回 True 表示已进入 RUNNING"""
     global _startup_step, _startup_step_start, _s5_hold_start
     global _s5_window_start, _s5_rpm_min, _s5_rpm_max, _s5_last_sample
+    global _exv_test_hold_logged
 
     if _startup_step == 0:
         _startup_step = 1
         _startup_step_start = now_ms
         state.startup_stage = 1
+        _exv_test_hold_logged = False
         print("[Supervisor] S0: 锁存启动请求，进入 STARTUP")
         return False
 
@@ -356,14 +364,27 @@ def _startup_tick(now_ms):
             _fail_startup(2, "超时/无反馈")
         return False
 
-    # ── S3: EXV 归零后开到固定开度 ──
+    # ── S3: EXV 启动定位；手动模式使用手动开度 ──
     if _startup_step == 3:
-        target = pp["EXV_START_POS"]
+        if not EXV_STARTUP_AUTO_OPEN_ENABLE:
+            target = (state.manual_params.get("MANUAL_EXV_PCT", 0.0)
+                      if state.manual_params.get("MANUAL_MODE_ENABLE", 0)
+                      else state.state_data[state.ST_VALVE_POS])
+            if not _exv_test_hold_logged:
+                print("[Supervisor] EXV 交叉测试：S3 保持，不自动开阀或启动压缩机")
+                _exv_test_hold_logged = True
+        elif state.manual_params.get("MANUAL_MODE_ENABLE", 0):
+            target = state.manual_params.get("MANUAL_EXV_PCT", 0.0)
+        else:
+            target = pp["EXV_START_POS"]
         il["exv_enable"] = True
         il["exv_target_pct"] = target
 
         if state.state_data[state.ST_VALVE_FAULT]:
             _fail_startup(3, "EXV_FAULT")
+            return False
+        if not EXV_STARTUP_AUTO_OPEN_ENABLE:
+            # 手动目标由 Valve_CRTL 执行，但保持在 S3，不进入 S4 启动压缩机。
             return False
         if abs(state.state_data[state.ST_VALVE_POS] - target) <= 2.0:
             print("[Supervisor] S3 完成: EXV 到位 %.1f%%" %
@@ -499,6 +520,60 @@ def _stopping_tick(now_ms):
         il["cond_fan_enable"] = False
         il["cond_fan_throttle_cmd"] = 0
         _enter_safe_stop("正常停机序列完成 (N5)")
+
+
+def _manual_standby_safe():
+    """SAFE_STOP 手动待机共用的故障、配置与通信联锁。"""
+    if not state.manual_params.get("MANUAL_MODE_ENABLE", 0):
+        return False
+    if state.retry_lockout or state.error_reg != 0xFFFFFFFF:
+        return False
+    if _has_severe_latched_faults():
+        return False
+    if not _validate_threshold_monotonicity():
+        return False
+    if state.protect_params["LINK_CHECK_ENABLE"] and not state.driver_link_ok:
+        return False
+    return True
+
+
+def _manual_standby_allowed():
+    """SAFE_STOP 手动待机；总使能关闭时独立手动运行不受系统报警阻断。"""
+    if not state.manual_params.get("MANUAL_MODE_ENABLE", 0):
+        return False
+    if not state.state_data[state.ST_SYSTEM_ENABLE]:
+        return True
+    return _manual_standby_safe()
+
+
+def _manual_exv_standby_allowed():
+    """总使能关闭时允许独立手动定位 EXV；系统报警不阻断，但阀驱动故障仍阻断。"""
+    return (state.manual_params.get("MANUAL_MODE_ENABLE", 0) and
+            not state.state_data[state.ST_VALVE_FAULT])
+
+
+def _apply_manual_standby_interlocks():
+    """保持 SAFE_STOP 状态，不启动自动时序；只按手动指令开放对应执行器。"""
+    il = state.supervisor_interlocks
+    armed = state.manual_throttle_armed
+    comp_throttle = (state.manual_params.get("MANUAL_COMP_THROTTLE", 0)
+                     if armed["comp"] else 0)
+    cond_throttle = (state.manual_params.get("MANUAL_COND_FAN_THROTTLE", 0)
+                     if armed["cond_fan"] else 0)
+    evap_throttle = (state.evap_fan_user_params.get("EVAP_FAN_USER_THROTTLE", 0)
+                     if armed["evap_fan"] else 0)
+
+    il["comp_enable"] = comp_throttle > 0
+    il["comp_throttle_cmd"] = comp_throttle if comp_throttle > 0 else 0
+    il["cond_fan_enable"] = (
+        cond_throttle > 0 or
+        bool(state.limit_actions & state.ACT_COND_FAN_MAX))
+    il["cond_fan_throttle_cmd"] = cond_throttle if cond_throttle > 0 else 0
+    il["evap_fan_enable"] = evap_throttle > 0
+    il["evap_fan_throttle_cmd"] = evap_throttle if evap_throttle > 0 else 0
+    il["exv_enable"] = True
+    il["exv_target_pct"] = state.manual_params.get("MANUAL_EXV_PCT", 0.0)
+    il["manual_exv_standby_enable"] = False
 
 
 # ═══════════════════════════════════════════════════════════
@@ -666,21 +741,37 @@ def tick():
         state.fault_reset_request = False
 
     mode = state.sys_mode
+    manual_standby = (
+        mode == state.MODE_SAFE_STOP and _manual_standby_allowed())
+    # SYSTEM_ENABLE=0 的独立手动运行不套用整机 RUNNING 保护规则；
+    # SYSTEM_ENABLE=1 时保留原保护监控和停机联锁。
+    protected_manual_standby = (
+        manual_standby and state.state_data[state.ST_SYSTEM_ENABLE])
+    manual_exv_standby = (
+        mode == state.MODE_SAFE_STOP and
+        not state.state_data[state.ST_SYSTEM_ENABLE] and
+        _manual_exv_standby_allowed())
 
     # 3) 规则延时表（任何模式都评估；武装由 rules 内部按 mode 判定）
-    fault_stop, limit_actions, normal_stop = _process_rules(mode, now_ms)
+    # 总使能开启的 SAFE_STOP 手动运行按 RUNNING 口径监控保护；
+    # 总使能关闭时只运行手动指令，不因整机报警规则阻断。
+    rule_mode = state.MODE_RUNNING if protected_manual_standby else mode
+    fault_stop, limit_actions, normal_stop = _process_rules(rule_mode, now_ms)
     state.limit_actions = limit_actions
 
     # 4) 正常停机优先于温控/其它非故障迁移
-    if normal_stop and mode in (state.MODE_STARTUP, state.MODE_RUNNING, state.MODE_ALARM):
+    if normal_stop and (mode in (state.MODE_STARTUP, state.MODE_RUNNING, state.MODE_ALARM)
+                        or protected_manual_standby):
         _begin_normal_stop()
         print("[Supervisor] %s -> STOPPING (Modbus 通讯断/正常停机)" %
               ("STARTUP" if mode == state.MODE_STARTUP else
+                "MANUAL" if protected_manual_standby else
                "ALARM" if mode == state.MODE_ALARM else "RUNNING"))
         return
 
     # 5) 故障停机优先于其它迁移
-    if fault_stop and mode in (state.MODE_STARTUP, state.MODE_RUNNING, state.MODE_ALARM):
+    if fault_stop and (mode in (state.MODE_STARTUP, state.MODE_RUNNING, state.MODE_ALARM)
+                        or protected_manual_standby):
         _begin_fault_stop()
         return
 
@@ -694,6 +785,17 @@ def tick():
         _enter_safe_stop("(SELF_TEST 通过)")
 
     elif mode == state.MODE_SAFE_STOP:
+        if manual_standby:
+            _apply_manual_standby_interlocks()
+            return
+        # 手动请求失效或硬联锁触发时，确保不残留上一周期手动输出。
+        _all_outputs_off()
+        if manual_exv_standby:
+            il = state.supervisor_interlocks
+            il["exv_enable"] = True
+            il["exv_target_pct"] = state.manual_params.get(
+                "MANUAL_EXV_PCT", 0.0)
+            il["manual_exv_standby_enable"] = True
         if not state.state_data[state.ST_SYSTEM_ENABLE]:
             return
         if state.retry_lockout:
